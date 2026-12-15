@@ -1,21 +1,23 @@
 // 设置与诊断页：
 // - 原生 iOS「设置」风格分组列表与彩色圆角图标徽章
 // - 本机配对与 Apple 账号状态胶囊直达
-// - 反射隧道模式配置（`auto` 自动检测外部反射绝不顶掉代理 / `builtIn` 内置反射 / `proxyApp` 仅用外部隧道）
+// - 反射隧道模式配置（`auto` 自动检测外部反射绝不顶掉代理 / `builtIn` 内置反射 / `proxyApp` 仅用外部隧道 / `loopback` 借用回环脚本通道）
 // - 存储空间双栏统计与分项安全清理
 // - 一键环境与开发者模式自检 + 脱敏日志导出
 
 import {
   Button,
+  DisclosureGroup,
   HStack,
   Image,
   List,
+  NavigationLink,
   NavigationStack,
   Picker,
+  Script,
   Section,
   Spacer,
   Text,
-  TextField,
   Toggle,
   useState,
   VStack,
@@ -25,16 +27,24 @@ import { clearDebugLog, debugLogCount } from "../core/debug";
 import type { PairingRecord } from "../core/pairing";
 import {
   checkRuntimeApiSupport,
-  validateReflectHost,
   type TunnelMode,
 } from "../core/tunnel_session";
 import { getDeviceBasicInfo } from "../device/services";
+import { loopbackStatus } from "../device/loopback/client";
 import {
+  formatRemainingExpiry,
+  loadAutoRefreshSnapshot,
   loadStoreSettings,
   saveStoreSettings,
+  syncAutoRefreshSnapshot,
   withDefaultTunnel,
   type StoreSettings,
 } from "../store/installer";
+import { executeSilentAutoRefresh } from "../utils/auto_refresh";
+import {
+  AUTOREFRESH_SHORTCUT_NAME,
+  presentSignedAutoRefreshShortcutImport,
+} from "../utils/shortcut_bundle";
 import {
   clearStoredIpas,
   clearTemporaryCache,
@@ -51,6 +61,7 @@ import {
   REMOTE_ZIP_URL,
 } from "../utils/version";
 import { MessageSheet } from "./MessageSheet";
+import { SettingsConnection } from "./SettingsConnection";
 import {
   BentoMetricTile,
   InlineFeedbackBar,
@@ -72,6 +83,38 @@ interface SettingsPageProps {
   onCloseScript?: () => void;
 }
 
+const TUNNEL_SOURCE_OPTIONS: ReadonlyArray<{
+  id: TunnelMode;
+  label: string;
+  detail: string;
+  systemImage: string;
+}> = [
+  {
+    id: "auto",
+    label: "自动识别（推荐）",
+    detail: "优先探测代理工具回环是否已通——已通则绝不碰 VPN 开关；未通才回退内置隧道；本机没有原生开发者接口时自动改走「回环」借道。",
+    systemImage: "sparkles",
+  },
+  {
+    id: "loopback",
+    label: "回环脚本借道",
+    detail: "借用「回环」脚本已经配对好的隧道访问设备服务（一次性本机通道）。适合本机 Scripting 没有原生开发者接口的情况。",
+    systemImage: "arrow.triangle.branch",
+  },
+  {
+    id: "proxyApp",
+    label: "代理工具提供",
+    detail: "由 Loon / Surge / Egern 一类把对端地址配成回环地址，脚本不碰 VPN 开关。",
+    systemImage: "app.connected.to.app.below.fill",
+  },
+  {
+    id: "builtIn",
+    label: "Scripting 自身",
+    detail: "用 Scripting 的 VPN 建回环隧道。会顶掉正在运行的代理工具。",
+    systemImage: "network.badge.shield.half.filled",
+  },
+];
+
 export function SettingsPage({
   pairing,
   account,
@@ -84,10 +127,12 @@ export function SettingsPage({
   onCloseScript,
 }: SettingsPageProps) {
   const [settings, setSettings] = useState<StoreSettings>(() => loadStoreSettings());
-  const [hostDraft, setHostDraft] = useState(settings.reflectHost);
+  const [tunnelSourceOpen, setTunnelSourceOpen] = useState(false);
   const [breakdown, setBreakdown] = useState(() => getStorageBreakdown());
   const [diagMessage, setDiagMessage] = useState<string | null>(null);
   const [busyDiag, setBusyDiag] = useState(false);
+  const [busyAutoTest, setBusyAutoTest] = useState(false);
+  const [autoSnap, setAutoSnap] = useState(() => syncAutoRefreshSnapshot());
   const [busyUpdate, setBusyUpdate] = useState(false);
   const [latestRemoteVer, setLatestRemoteVer] = useState<string | null>(null);
   const [hasRemoteUpdate, setHasRemoteUpdate] = useState(false);
@@ -95,6 +140,14 @@ export function SettingsPage({
   const [tipErr, setTipErr] = useState(false);
 
   const currentVersion = getCurrentStoreVersion();
+  const liveSettings = loadStoreSettings();
+  const teamMembHint =
+    account &&
+    liveSettings.selectedTeamFree === false &&
+    liveSettings.selectedTeamMembershipExpires &&
+    liveSettings.selectedTeamMembershipExpires > 0
+      ? ` · 会员${formatRemainingExpiry(liveSettings.selectedTeamMembershipExpires).label}`
+      : "";
   const apiSupport = checkRuntimeApiSupport();
 
   async function handleCheckScriptUpdate() {
@@ -113,18 +166,14 @@ export function SettingsPage({
       const changelogBlock = res.info.changelog
         ? `\n\n更新内容：\n${res.info.changelog}`
         : "";
-      const choice = await Dialog.actionSheet({
+      const confirmUpdate = await Dialog.confirm({
         title: `发现新版本 v${res.latestVersion}`,
         message: `当前版本 v${res.currentVersion}${changelogBlock}`,
-        cancelButton: true,
-        actions: [
-          { label: "立即静默热更新（推荐）" },
-          { label: "通过 Scripting 导入器更新" },
-          { label: "打开 GitHub 发布页" },
-        ],
+        confirmLabel: "立即更新",
+        cancelLabel: "稍后",
       });
 
-      if (choice === 0) {
+      if (confirmUpdate) {
         setTipErr(false);
         setTip(`正在下载并校验 v${res.latestVersion} 更新包…`);
         await applyRemoteHotUpdate(res.info);
@@ -139,10 +188,6 @@ export function SettingsPage({
         if (reopenNow && onCloseScript) {
           onCloseScript();
         }
-      } else if (choice === 1) {
-        await Safari.openURL(getOneTapImportUrl(res.info.downloadUrl));
-      } else if (choice === 2) {
-        await Safari.openURL(res.info.releaseUrl || GITHUB_REPO_URL);
       }
     } catch (err) {
       setTipErr(true);
@@ -179,17 +224,60 @@ export function SettingsPage({
   function updateSetting(patch: Partial<StoreSettings>) {
     const next = saveStoreSettings(patch);
     setSettings(next);
+    setAutoSnap(loadAutoRefreshSnapshot());
   }
 
-  function handleSaveHost() {
+  async function handleInstallShortcutNow() {
     try {
-      const valid = validateReflectHost(hostDraft);
-      updateSetting({ reflectHost: valid });
-      setTipErr(false);
-      setTip(`已保存反射地址 ${valid}`);
+      const targetApp = await presentSignedAutoRefreshShortcutImport();
+      if (targetApp) {
+        setTipErr(false);
+        setTip(
+          `已唤起导入「${AUTOREFRESH_SHORTCUT_NAME}」：添加后点一下指令内蓝色的「脚本」选中「本机侧载商店」，再去底部「自动化」绑定无线局域网即可`
+        );
+      }
     } catch (err) {
       setTipErr(true);
-      setTip(err instanceof Error ? err.message : String(err));
+      setTip(`唤起快捷指令导入失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleOpenAutomationGuide() {
+    const runSingleUrl = Script.createRunSingleURLScheme(Script.name || "本机侧载商店", {
+      action: "auto_refresh",
+    });
+    const idx = await Dialog.actionSheet({
+      title: "绑定自动化触发与测试",
+      message:
+        `导入「${AUTOREFRESH_SHORTCUT_NAME}」后（内置局域网 IPv4 检测 + Scripting 原生后台运行脚本动作），请完成以下两步：\n\n` +
+        `1. 在快捷指令里点开「${AUTOREFRESH_SHORTCUT_NAME}」，点一下「运行脚本」里的蓝色「脚本」槽位，选中「本机侧载商店」\n` +
+        `2. 切到底部「自动化」→ 右上角「+」→ 选「无线局域网」（任意网络 · 立即运行）或「特定时间」→ 选中「${AUTOREFRESH_SHORTCUT_NAME}」完成！`,
+      cancelButton: true,
+      actions: [
+        { label: "打开「快捷指令」App 去选脚本与绑自动化" },
+        { label: "立即模拟测试一次强制自动续期" },
+        { label: "复制调用 URL Scheme（备用）" },
+      ],
+    });
+    if (idx === 0) {
+      await Safari.openURL("shortcuts://");
+    } else if (idx === 1) {
+      if (busyAutoTest) return;
+      setBusyAutoTest(true);
+      setTipErr(false);
+      setTip("正在模拟快捷指令执行自动续期…");
+      try {
+        const res = await executeSilentAutoRefresh({ force: true, notifyOnSuccess: true });
+        setAutoSnap(loadAutoRefreshSnapshot());
+        setTipErr(!res.ok);
+        setTip(res.message);
+      } finally {
+        setBusyAutoTest(false);
+      }
+    } else if (idx === 2) {
+      Pasteboard.setString(runSingleUrl);
+      setTipErr(false);
+      setTip("已复制自动续期 URL Scheme 到剪贴板");
     }
   }
 
@@ -197,29 +285,74 @@ export function SettingsPage({
     setBusyDiag(true);
     try {
       const lines: string[] = ["本机环境与通道诊断报告"];
+      const loopbackUsable =
+        settings.tunnelMode === "loopback" ||
+        (settings.tunnelMode === "auto" && !apiSupport.supported);
       lines.push(
-        `1. 运行接口支持：${
-          apiSupport.supported ? "完整支持" : `缺少 ${apiSupport.missing.join(", ")}`
+        `1. 原生开发者接口：${
+          apiSupport.supported
+            ? "完整支持"
+            : `缺少 ${apiSupport.missing.join(", ")}${
+                loopbackUsable ? "（将自动改用「回环」借道）" : "（当前通道来源无法使用）"
+              }`
         }`
       );
-      lines.push(`2. 本机配对记录：${pairing ? `已加载 (${pairing.identifier})` : "未配对"}`);
-      lines.push(`3. Apple ID 会话：${account ? `已登录 (${account.email})` : "未登录"}`);
-      lines.push(`4. 隧道策略：${settings.tunnelMode}（反射地址 ${settings.reflectHost}）`);
 
-      if (apiSupport.supported && pairing) {
+      // 回环脚本的状态：借道模式下配对与隧道都在回环手里。
+      let loopbackText = "未响应（请确认「回环」脚本已安装并可运行）";
+      try {
+        const state = await loopbackStatus(8000);
+        const engineText = state.engine ? ` · 引擎 ${state.engine}` : "";
+        const tunnelText =
+          state.status === "tunnel_open"
+            ? " · 隧道已开"
+            : state.status === "paired"
+              ? " · 已配对（隧道未开，续签时会自动打开）"
+              : "";
+        loopbackText = `${state.status}${engineText}${tunnelText}`;
+      } catch {
+        // 回环不可达时保持默认文案
+      }
+      lines.push(`2. 回环脚本：${loopbackText}`);
+      lines.push(
+        `3. 本机配对记录：${
+          pairing
+            ? `已加载 (${pairing.identifier})`
+            : loopbackUsable
+              ? "未配对（借道模式下配对在「回环」脚本内，不影响续签）"
+              : "未配对"
+        }`
+      );
+      lines.push(`4. Apple ID 会话：${account ? `已登录 (${account.email})` : "未登录"}`);
+      const sourceLabel =
+        TUNNEL_SOURCE_OPTIONS.find((o) => o.id === settings.tunnelMode)?.label ?? settings.tunnelMode;
+      lines.push(`5. 隧道来源：${sourceLabel}（对端地址 ${settings.reflectHost}）`);
+
+      // 直接试一次真实通道：auto 模式会在缺原生接口时自动改走回环。
+      const canProbe =
+        settings.tunnelMode === "loopback" ||
+        settings.tunnelMode === "auto" ||
+        (apiSupport.supported && Boolean(pairing));
+      if (canProbe) {
         const info = await withDefaultTunnel(async (tunnel) => {
           const services = await tunnel.listServices(false);
           const basic = await getDeviceBasicInfo(tunnel);
           return {
-            source: tunnel.effectiveSource,
+            source: tunnel.source,
             serviceCount: services.size,
             basic,
           };
         });
-        lines.push(`5. RSD 隧道连通：已建立（来源 ${info.source}，共 ${info.serviceCount} 项设备服务）`);
-        lines.push(`6. 设备机型版本：${info.basic.deviceName} · iOS ${info.basic.productVersion} (${info.basic.buildVersion})`);
         lines.push(
-          `7. 开发者模式状态：${
+          `6. 设备通道：已建立（来源 ${
+            info.source === "loopback" ? "回环借道" : info.source
+          }，共 ${info.serviceCount} 项设备服务）`
+        );
+        lines.push(
+          `7. 设备机型版本：${info.basic.deviceName} · iOS ${info.basic.productVersion} (${info.basic.buildVersion})`
+        );
+        lines.push(
+          `8. 开发者模式状态：${
             info.basic.developerMode === true
               ? "已开启"
               : info.basic.developerMode === false
@@ -227,12 +360,14 @@ export function SettingsPage({
                 : "未知"
           }`
         );
+      } else {
+        lines.push("6. 设备通道：未检测（当前通道来源需要原生开发者接口与本机配对记录）");
       }
       setDiagMessage(lines.join("\n"));
     } catch (err) {
       setDiagMessage(
         `通道自检未通过\n${err instanceof Error ? err.message : String(err)}\n\n` +
-          "排查建议：\n• 确认设备已连接 Wi‑Fi（蜂窝移动网络无法建立无线调试连接）\n• 确认已开启「设置 → 隐私与安全性 → 开发者模式」\n• 若使用外部代理软件反射，请确认已配置 10.7.0.1 回环映射"
+          "排查建议：\n• 确认「回环」脚本已配对，并处于 rsd-sdk / WASM / Python 后端（原生 RSD 后端不外借通道）\n• 确认设备已连接 Wi‑Fi（蜂窝移动网络无法建立无线调试连接）\n• 确认已开启「设置 → 隐私与安全性 → 开发者模式」\n• 若使用外部代理软件反射，请确认已配置 10.7.0.1 回环映射"
       );
     } finally {
       setBusyDiag(false);
@@ -288,8 +423,17 @@ export function SettingsPage({
         {!apiSupport.supported ? (
           <Section header={<Text>运行环境提示</Text>}>
             <InlineFeedbackBar
-              message={`当前环境缺少开发者接口：${apiSupport.missing.join("、")}。请确保在前台主脚本中运行。`}
-              isError
+              message={
+                settings.tunnelMode === "loopback" ||
+                settings.tunnelMode === "auto"
+                  ? `当前 Scripting 缺少原生开发者接口（${apiSupport.missing.join(
+                      "、"
+                    )}），将自动借用「回环」脚本的通道访问设备。若续签失败，请确认「回环」已配对且处于 rsd-sdk / WASM / Python 后端。`
+                  : `当前环境缺少开发者接口：${apiSupport.missing.join(
+                      "、"
+                    )}。当前通道来源需要原生接口，请改用「自动识别」或「回环脚本借道」。`
+              }
+              isError={settings.tunnelMode !== "loopback" && settings.tunnelMode !== "auto"}
             />
           </Section>
         ) : null}
@@ -338,9 +482,9 @@ export function SettingsPage({
                 </Text>
                 <Text font="caption2" foregroundStyle="secondaryLabel" lineLimit={1}>
                   {account
-                    ? settings.selectedTeamName
-                      ? `${account.email} · ${settings.selectedTeamName}`
-                      : account.email
+                    ? liveSettings.selectedTeamName
+                      ? `${account.email} · ${liveSettings.selectedTeamName}${teamMembHint}`
+                      : `${account.email}${teamMembHint}`
                     : "免费个人 Apple ID 即可登录签名"}
                 </Text>
               </VStack>
@@ -367,40 +511,71 @@ export function SettingsPage({
         </Section>
 
         <Section
-          header={<Text>本机反射隧道 (LocalDevVPN)</Text>}
+          header={<Text>连接</Text>}
           footer={
             <Text font="caption2" foregroundStyle="tertiaryLabel">
-              iOS 同时仅允许一条 VPN 隧道生效。「自动识别」会先探测外部回环反射是否已接通——若已接通绝不调用 VPN.start()，避免顶掉正在运行的代理隧道。
+              安装与续期需经过系统的本机开发者通道，该通道只听本机地址，因此需要一条把流量在设备内部闭合的回环隧道。iOS 同时只允许一条 VPN 生效：用 Scripting 自身会顶掉正在跑的代理工具；常驻代理可在「连接设置」复制现成回环模块。
             </Text>
           }
         >
-          <HStack spacing={10}>
-            <SettingsIconBadge systemName="network" tint="systemBlue" size={28} />
-            <Picker
-              title="隧道策略"
-              value={settings.tunnelMode}
-              onChanged={(mode: string) => updateSetting({ tunnelMode: mode as TunnelMode })}
-            >
-              <Text tag="auto">自动识别（推荐）</Text>
-              <Text tag="builtIn">Scripting 内置反射 VPN</Text>
-              <Text tag="proxyApp">仅用外部反射</Text>
-            </Picker>
-          </HStack>
+          <DisclosureGroup
+            label={
+              <HStack frame={{ maxWidth: "infinity" }} spacing={10}>
+                <SettingsIconBadge systemName="network" tint="systemBlue" size={28} />
+                <Text foregroundStyle="label">隧道来源</Text>
+                <Spacer />
+                <Text font="caption" foregroundStyle="secondaryLabel">
+                  {TUNNEL_SOURCE_OPTIONS.find((o) => o.id === settings.tunnelMode)?.label ?? ""}
+                </Text>
+              </HStack>
+            }
+            isExpanded={tunnelSourceOpen}
+            onChanged={(value: boolean) => setTunnelSourceOpen(value)}
+          >
+            {TUNNEL_SOURCE_OPTIONS.map((opt) => (
+              <Button
+                key={opt.id}
+                buttonStyle="borderless"
+                action={() => updateSetting({ tunnelMode: opt.id })}
+              >
+                <HStack frame={{ maxWidth: "infinity" }} spacing={10} alignment="top" padding={{ vertical: 2 }}>
+                  <Image
+                    systemName={opt.systemImage}
+                    foregroundStyle={settings.tunnelMode === opt.id ? "systemBlue" : "secondaryLabel"}
+                    frame={{ width: 22 }}
+                  />
+                  <VStack alignment="leading" spacing={2}>
+                    <Text foregroundStyle="label">{opt.label}</Text>
+                    <Text font="caption2" foregroundStyle="secondaryLabel">
+                      {opt.detail}
+                    </Text>
+                  </VStack>
+                  <Spacer />
+                  {settings.tunnelMode === opt.id ? (
+                    <Image systemName="checkmark" foregroundStyle="systemBlue" font="body" />
+                  ) : null}
+                </HStack>
+              </Button>
+            ))}
+          </DisclosureGroup>
 
-          <HStack spacing={10}>
-            <SettingsIconBadge systemName="point.3.connected.trianglepath.dotted" tint="systemTeal" size={28} />
-            <Text foregroundStyle="label">反射地址</Text>
-            <Spacer />
-            <TextField
-              title="10.7.0.1"
-              value={hostDraft}
-              onChanged={setHostDraft}
-              keyboardType="numbersAndPunctuation"
-              multilineTextAlignment="trailing"
-              frame={{ maxWidth: 145 }}
-            />
-            <Button title="保存" action={handleSaveHost} />
-          </HStack>
+          <NavigationLink
+            destination={
+              <SettingsConnection
+                currentHost={settings.reflectHost}
+                onUpdateHost={(host) => updateSetting({ reflectHost: host })}
+              />
+            }
+          >
+            <HStack frame={{ maxWidth: "infinity" }} spacing={10}>
+              <SettingsIconBadge systemName="point.3.connected.trianglepath.dotted" tint="systemTeal" size={28} />
+              <Text foregroundStyle="label">连接设置</Text>
+              <Spacer />
+              <Text font="caption" foregroundStyle="secondaryLabel">
+                {settings.reflectHost}
+              </Text>
+            </HStack>
+          </NavigationLink>
         </Section>
 
         <Section header={<Text>默认重签名偏好</Text>}>
@@ -432,6 +607,72 @@ export function SettingsPage({
               onChanged={(v) => updateSetting({ reuseExtensionAppIds: v })}
             />
           </HStack>
+        </Section>
+
+        <Section
+          header={<Text>自动续期与快捷指令自动化</Text>}
+          footer={
+            <Text font="caption2" foregroundStyle="tertiaryLabel">
+              {autoSnap.lastResultSummary
+                ? `最近自动续期记录：${autoSnap.lastResultSummary}`
+                : "配合系统「快捷指令 → 自动化」（连接 Wi‑Fi 或每日定时触发），平时未到期后台 1ms 静默跳过，临近到期自动续满 7 天。"}
+            </Text>
+          }
+        >
+          <HStack spacing={10}>
+            <SettingsIconBadge systemName="clock.arrow.2.circlepath" tint="systemGreen" size={28} />
+            <Toggle
+              title="允许快捷指令自动续期"
+              value={settings.autoRefreshEnabled}
+              onChanged={(v) => updateSetting({ autoRefreshEnabled: v })}
+            />
+          </HStack>
+
+          <HStack spacing={10}>
+            <SettingsIconBadge systemName="calendar.badge.clock" tint="systemOrange" size={28} />
+            <Picker
+              title="触发续期条件"
+              value={String(settings.autoRefreshThresholdDays)}
+              onChanged={(val: string) =>
+                updateSetting({ autoRefreshThresholdDays: parseInt(val, 10) || 3 })
+              }
+            >
+              <Text tag="2">剩余 ≤ 2 天时续期</Text>
+              <Text tag="3">剩余 ≤ 3 天时续期（推荐）</Text>
+              <Text tag="4">剩余 ≤ 4 天时续期</Text>
+              <Text tag="5">剩余 ≤ 5 天时续期</Text>
+            </Picker>
+          </HStack>
+
+          <Button action={() => void handleInstallShortcutNow()}>
+            <HStack spacing={12} padding={{ vertical: 2 }}>
+              <SettingsIconBadge systemName="plus.app.fill" tint="systemBlue" size={28} />
+              <VStack alignment="leading" spacing={2}>
+                <Text font="subheadline" fontWeight="semibold" foregroundStyle="systemBlue">
+                  一键跳转添加「{AUTOREFRESH_SHORTCUT_NAME}」
+                </Text>
+                <Text font="caption2" foregroundStyle="secondaryLabel">
+                  含局域网检测 + Scripting 原生后台运行动作（导入后选定本脚本即可）
+                </Text>
+              </VStack>
+              <Spacer />
+              <Image systemName="arrow.up.forward.app.fill" font="caption" foregroundStyle="systemBlue" />
+            </HStack>
+          </Button>
+
+          <Button
+            disabled={busyAutoTest}
+            action={() => void handleOpenAutomationGuide()}
+          >
+            <HStack spacing={12}>
+              <SettingsIconBadge systemName="bolt.badge.clock.fill" tint="systemIndigo" size={28} />
+              <Text foregroundStyle="label">
+                {busyAutoTest ? "正在执行自动续期测试…" : "绑定自动化步骤与立即测试"}
+              </Text>
+              <Spacer />
+              <Image systemName="chevron.right" font="caption" foregroundStyle="tertiaryLabel" />
+            </HStack>
+          </Button>
         </Section>
 
         <Section
