@@ -10,6 +10,7 @@ import * as path from "node:path";
 declare const FileManager:
   | {
       documentsDirectory?: string;
+      appGroupDocumentsDirectory?: string;
     }
   | undefined;
 
@@ -37,6 +38,33 @@ export function getDataRoot(): string {
 
 export function dataPath(...segments: string[]): string {
   const full = path.join(getDataRoot(), ...segments);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  return full;
+}
+
+/**
+ * 获取主 App 与快捷指令后台扩展 (`intent.tsx`) 共用的 App Group 存储目录。
+ * 仅用于存放非敏感的自动续期到期日摘要快照，供快捷指令在后台 1ms 判断是否需要唤起续期。
+ */
+export function getSharedAppGroupDataRoot(): string {
+  if (overrideRoot) {
+    const dir = path.join(overrideRoot, "shared");
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+  const base =
+    typeof FileManager !== "undefined" &&
+    FileManager !== null &&
+    typeof FileManager.appGroupDocumentsDirectory === "string" &&
+    FileManager.appGroupDocumentsDirectory.length > 0
+      ? path.join(FileManager.appGroupDocumentsDirectory, "LocalStore")
+      : getDataRoot();
+  fs.mkdirSync(base, { recursive: true });
+  return base;
+}
+
+export function sharedDataPath(...segments: string[]): string {
+  const full = path.join(getSharedAppGroupDataRoot(), ...segments);
   fs.mkdirSync(path.dirname(full), { recursive: true });
   return full;
 }
