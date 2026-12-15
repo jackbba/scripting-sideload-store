@@ -23,7 +23,7 @@ import {
   type PlistNode,
 } from "../core/plist";
 import { BufferedReader, withTimeout, type ByteStream } from "../core/stream";
-import type { ManagedDeviceTunnel } from "../core/tunnel_session";
+import type { DeviceTunnel } from "../core/device_tunnel";
 import { uuidV4 } from "../sign/crypto_pure";
 import { dataDir, replaceFileSync } from "../store/paths";
 import { withKeepAlive } from "../utils/keepalive";
@@ -77,7 +77,7 @@ export function selectJitModeForApp(appName: string): JitScriptMode {
 // ── Cryptexd & Apple TSS ────────────────────────────────────────────────────
 
 async function callCryptexdRoutine(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   routine: string,
   argv: XpcValue,
   files: ReadonlyArray<[number, Uint8Array]> = [],
@@ -130,7 +130,7 @@ async function callCryptexdRoutine(
 }
 
 /** 检查当前设备是否已经挂载了开发者磁盘镜像 (DDI)。 */
-export async function isDdiMounted(tunnel: ManagedDeviceTunnel): Promise<boolean> {
+export async function isDdiMounted(tunnel: DeviceTunnel): Promise<boolean> {
   // 若 debugproxy 服务已经出现在服务目录，也代表开发者镜像已就绪
   const services = await tunnel.listServices(false);
   if (services.has(DEBUG_PROXY_SERVICE)) return true;
@@ -290,7 +290,7 @@ async function requestAppleTssCryptexTicket(
 
 /** 确保本机已挂载开发者磁盘镜像；若新执行了挂载，自动刷新隧道服务列表。 */
 export async function ensureDeveloperDiskImage(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   onStatus?: (msg: string) => void
 ): Promise<boolean> {
   if (await isDdiMounted(tunnel)) {
@@ -381,7 +381,7 @@ export async function ensureDeveloperDiskImage(
 // ── CoreDevice App Launch ───────────────────────────────────────────────────
 
 export async function launchAppViaCoreDevice(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   bundleId: string,
   startStopped = false
 ): Promise<number> {
@@ -619,7 +619,7 @@ async function serveBrkRequests(gdb: GdbSession, mode: "legacy" | "universal"): 
  * 为已安装应用开启 JIT（自动按需挂载 DDI -> CoreDevice 启动应用 -> debugproxy 附加激活）。
  */
 export async function enableAppJit(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   bundleId: string,
   appName: string,
   onStatus?: (msg: string) => void
