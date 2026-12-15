@@ -113,13 +113,24 @@ export function MyAppsPage({
 
   const updates = findAvailableUpdates(installed, catalog);
 
-  // 计算最短剩余到期时间用于顶部概览磁贴
-  const earliestExpiry = (() => {
+  // 计算最短剩余到期时间与受限来源用于顶部概览磁贴
+  const earliestInfo = (() => {
     const timed = installed.filter((r) => r.expires > 0);
     if (timed.length === 0) return null;
-    const minExp = timed.reduce((acc, cur) => (cur.expires < acc ? cur.expires : acc), timed[0].expires);
-    return formatRemainingExpiry(minExp);
+    const minRec = timed.reduce((acc, cur) => (cur.expires < acc.expires ? cur : acc), timed[0]);
+    return {
+      record: minRec,
+      formatted: formatRemainingExpiry(minRec.expires),
+    };
   })();
+  const earliestExpiry = earliestInfo?.formatted ?? null;
+  const earliestSubtitle = !earliestInfo
+    ? "安装后显示"
+    : earliestInfo.record.expiryLimitedBy === "membership"
+      ? "随会员到期"
+      : earliestInfo.record.expiryLimitedBy === "cert"
+        ? "随证书到期"
+        : "免重签续期";
 
   function handleRefreshAll() {
     void onRunTask(
@@ -527,7 +538,7 @@ export function MyAppsPage({
             <BentoMetricTile
               title="最快到期"
               value={earliestExpiry ? earliestExpiry.label.replace(/^剩余\s*/, "") : "—"}
-              subtitle={earliestExpiry ? "免重签续期" : "安装后显示"}
+              subtitle={earliestSubtitle}
               systemName="clock.badge.checkmark.fill"
               tone={expiryTone}
             />
@@ -758,6 +769,11 @@ export function MyAppsPage({
                       </Text>
                       <HStack spacing={6}>
                         <StatusPill label={exp.label} systemImage={expIcon} tone={expTone} />
+                        {!rec.teamFree && rec.expiryLimitedBy === "membership" ? (
+                          <StatusPill label="随会员到期" systemImage="calendar.badge.clock" tone="teal" />
+                        ) : rec.expiryLimitedBy === "cert" ? (
+                          <StatusPill label="随证书到期" systemImage="checkmark.seal" tone="warning" />
+                        ) : null}
                         {appTakesLiveContainerCert(rec.kind) && rec.lcCertSerial !== rec.certSerial ? (
                           <StatusPill label="待导入免JIT证书" systemImage="key.fill" tone="warning" />
                         ) : null}
