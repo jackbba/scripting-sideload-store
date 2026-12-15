@@ -9,12 +9,17 @@
 
 import { discoverPairingService } from "./bonjour";
 import { debugLog, describeError } from "./debug";
+import type {
+  DeviceTunnel,
+  PlistServiceLike,
+  TunnelService,
+} from "./device_tunnel";
 import { loadPairing, type PairingRecord } from "./pairing";
 import { RemotePairingClient, RpPairingSocket, type PeerHandshakeInfo } from "./rppairing";
 import { delay, MAX_CHUNK, withTimeout, type ByteStream } from "./stream";
 import { connectTCP, probeTCP, probeTCPDetail } from "./tcp";
 
-export type TunnelMode = "auto" | "builtIn" | "proxyApp";
+export type TunnelMode = "auto" | "builtIn" | "proxyApp" | "loopback";
 
 export interface TunnelEndpoint {
   host: string;
@@ -381,12 +386,14 @@ export async function verifyDevicePairing(
  * - 单条原生隧道最多 4 条并发 TCP 连接，这里用信号量限制并发业务流 <= 2（预留 2 个名额给 listServices 与关闭回收）
  * - 单次读写强制 <= 16384 字节，且单条连接上串行化 read / write
  */
-export class ManagedDeviceTunnel {
+export class ManagedDeviceTunnel implements DeviceTunnel {
   private closed = false;
   private activeSlots = 0;
   private readonly maxSlots = 2;
   private readonly waiters: Array<() => void> = [];
-  private serviceCache: Map<string, VPNRSDService> | null = null;
+  private serviceCache: Map<string, TunnelService> | null = null;
+
+  readonly source = "native";
 
   constructor(
     readonly tunnel: VPNRSDTunnel,
@@ -413,14 +420,14 @@ export class ManagedDeviceTunnel {
   }
 
   /** 查询并缓存精确的服务目录。 */
-  async listServices(refresh = false): Promise<Map<string, VPNRSDService>> {
+  async listServices(refresh = false): Promise<Map<string, TunnelService>> {
     if (this.serviceCache && !refresh) return this.serviceCache;
     const release = await this.acquireSlot();
     try {
       const list = await this.tunnel.listServices(refresh ? { refresh: true } : undefined);
-      const map = new Map<string, VPNRSDService>();
+      const map = new Map<string, TunnelService>();
       for (const item of list) {
-        map.set(item.name, item);
+        map.set(item.name, { name: item.name, port: (item as { port?: number }).port });
       }
       this.serviceCache = map;
       return map;
@@ -429,7 +436,7 @@ export class ManagedDeviceTunnel {
     }
   }
 
-  async requireService(serviceName: string, refreshIfMissing = false): Promise<VPNRSDService> {
+  async requireService(serviceName: string, refreshIfMissing = false): Promise<TunnelService> {
     let map = await this.listServices(false);
     let found = map.get(serviceName);
     if (!found && refreshIfMissing) {
@@ -447,12 +454,12 @@ export class ManagedDeviceTunnel {
   /** 在连接配额保护下使用 DeviceServices RSDSession 执行单次 plist / AFC 业务。 */
   async withPlistService<T>(
     serviceName: string,
-    work: (service: DeviceServices.RSDServiceSession) => Promise<T>,
+    work: (service: PlistServiceLike) => Promise<T>,
     timeoutMs = 30_000,
   ): Promise<T> {
     await this.requireService(serviceName);
     const release = await this.acquireSlot();
-    let rsdSession: DeviceServices.RSDSession | null = null;
+    let rsdSession: any = null;
     try {
       rsdSession = await DeviceServices.openRSDSession(this.tunnel);
       const svc = await rsdSession.openService({
@@ -461,7 +468,7 @@ export class ManagedDeviceTunnel {
         maximumFrameBytes: 8_388_608,
       });
       try {
-        return await work(svc);
+        return await work(svc as PlistServiceLike);
       } finally {
         await svc.close().catch(() => undefined);
       }
