@@ -5,6 +5,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Script } from "scripting";
+import { appleHttpRequest } from "../apple/http_apple";
 import { readU16LE, readU32LE, toHex, toNodeBuffer } from "../core/bytes";
 import { debugLog } from "../core/debug";
 import { inflateRaw, sha256 } from "../sign/crypto_pure";
@@ -14,8 +15,8 @@ import {
 } from "../sign/zip_stream";
 import { replaceFileSync } from "../store/paths";
 
-export const STORE_VERSION = "1.1.1";
-export const GITHUB_OWNER = "dingw110";
+export const STORE_VERSION = "1.3.0";
+export const GITHUB_OWNER = "jackbba";
 export const GITHUB_REPO = "scripting-sideload-store";
 export const GITHUB_REPO_URL = `https://github.com/${GITHUB_OWNER}/${GITHUB_REPO}`;
 export const REMOTE_ZIP_URL = `https://raw.githubusercontent.com/${GITHUB_OWNER}/${GITHUB_REPO}/main/dist/LocalSideloadStore.zip`;
@@ -45,7 +46,7 @@ export function getCurrentStoreVersion(): string {
 }
 
 export function getOneTapImportUrl(zipUrl: string = REMOTE_ZIP_URL): string {
-  return Script.createImportScriptsURLScheme([zipUrl]);
+  return `scripting://import_scripts?urls=${encodeURIComponent(JSON.stringify([zipUrl]))}`;
 }
 
 function parseSemverParts(v: string): number[] {
@@ -72,17 +73,35 @@ export function compareSemver(a: string, b: string): number {
 
 async function fetchBytesNoCache(url: string): Promise<Uint8Array> {
   const sep = url.includes("?") ? "&" : "?";
-  const resp = await fetch(`${url}${sep}_t=${Date.now()}`, {
-    headers: {
-      Accept: "*/*",
-      "Cache-Control": "no-cache",
-    },
-  });
-  if (!resp.ok) {
-    throw new Error(`请求远程版本失败 (HTTP ${resp.status})`);
+  const targetUrl = `${url}${sep}_t=${Date.now()}`;
+  try {
+    const resp = await fetch(targetUrl, {
+      headers: {
+        Accept: "*/*",
+        "Cache-Control": "no-cache",
+      },
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    const ab = await resp.arrayBuffer();
+    return new Uint8Array(ab);
+  } catch (fetchErr) {
+    // 若系统 NSURLSession 因代理重写或特殊协议限制报 NSURLErrorDomain -1002，自动回退纯 TLS 直连
+    debugLog("update", `fetch fallback to raw TLS: ${String(fetchErr)}`);
+    const rawResp = await appleHttpRequest(targetUrl, {
+      method: "GET",
+      headers: [
+        ["Accept", "*/*"],
+        ["Cache-Control", "no-cache"],
+      ],
+      timeoutMs: 30_000,
+    });
+    if (rawResp.status < 200 || rawResp.status >= 300) {
+      throw new Error(`请求远程版本失败 (HTTP ${rawResp.status})`);
+    }
+    return rawResp.body;
   }
-  const ab = await resp.arrayBuffer();
-  return new Uint8Array(ab);
 }
 
 /** 请求 GitHub 分发仓库的 `dist/version.json`，检查是否有新版本可用。 */
