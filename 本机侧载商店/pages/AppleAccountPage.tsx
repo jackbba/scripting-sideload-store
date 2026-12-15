@@ -45,13 +45,40 @@ import {
 } from "../apple/portal";
 import { buildP12, generateP12Password, openP12 } from "../sign/p12";
 import { loadSigningKey } from "../sign/rsa";
-import { loadStoreSettings, saveStoreSettings } from "../store/installer";
+import {
+  formatRemainingExpiry,
+  loadStoreSettings,
+  saveStoreSettings,
+  syncInstalledRecordsWithTeamAndCerts,
+} from "../store/installer";
 import { askTwoFactorCode } from "../utils/ui_dialogs";
 import {
   InlineFeedbackBar,
   SettingsIconBadge,
   StatusPill,
+  type SemanticTone,
 } from "./ui_kit";
+
+function formatCertOrMembershipStatus(expiresUnixSec: number): {
+  dateStr: string;
+  pillLabel: string;
+  tone: SemanticTone;
+} {
+  if (!expiresUnixSec || expiresUnixSec <= 0) {
+    return { dateStr: "长期有效", pillLabel: "有效", tone: "success" };
+  }
+  const dateStr = new Date(expiresUnixSec * 1000).toISOString().slice(0, 10);
+  const rem = formatRemainingExpiry(expiresUnixSec);
+  if (rem.expired) {
+    return { dateStr, pillLabel: "已到期", tone: "danger" };
+  }
+  const diffDays = Math.floor((expiresUnixSec - Math.floor(Date.now() / 1000)) / 86400);
+  return {
+    dateStr,
+    pillLabel: rem.label,
+    tone: diffDays < 30 ? "warning" : "success",
+  };
+}
 
 interface AppleAccountPageProps {
   onAccountChanged?: (account: AppleAccount | null) => void;
@@ -95,13 +122,18 @@ export function AppleAccountPage({ onAccountChanged }: AppleAccountPageProps) {
         teamList[0];
       if (activeTeam) {
         setSelectedTeamId(activeTeam.id);
+        const certList = await portal.certificateList(activeTeam.id);
+        setCerts(certList);
+        syncInstalledRecordsWithTeamAndCerts(activeTeam, certList);
+        const currentSettings = loadStoreSettings();
         saveStoreSettings({
           selectedTeamId: activeTeam.id,
           selectedTeamFree: activeTeam.free,
           selectedTeamName: activeTeam.name,
+          selectedTeamMembershipExpires:
+            activeTeam.membershipExpires ||
+            (!activeTeam.free ? currentSettings.selectedTeamMembershipExpires : undefined),
         });
-        const certList = await portal.certificateList(activeTeam.id);
-        setCerts(certList);
       }
       setStatus("");
     } catch (err) {
@@ -432,6 +464,7 @@ export function AppleAccountPage({ onAccountChanged }: AppleAccountPageProps) {
                   selectedTeamId: val,
                   selectedTeamFree: chosen?.free,
                   selectedTeamName: chosen?.name,
+                  selectedTeamMembershipExpires: chosen?.membershipExpires || undefined,
                 });
                 void refreshTeamAndCerts(val);
               }}
@@ -442,6 +475,43 @@ export function AppleAccountPage({ onAccountChanged }: AppleAccountPageProps) {
                 </Text>
               ))}
             </Picker>
+
+            {activeTeam && !activeTeam.free ? (
+              (() => {
+                const effMembExp =
+                  activeTeam.membershipExpires ||
+                  loadStoreSettings().selectedTeamMembershipExpires ||
+                  0;
+                const membStatus = formatCertOrMembershipStatus(effMembExp);
+                return (
+                  <HStack spacing={12} padding={{ vertical: 3 }}>
+                    <SettingsIconBadge
+                      systemName="person.text.rectangle.fill"
+                      tint={
+                        membStatus.tone === "danger"
+                          ? "systemRed"
+                          : membStatus.tone === "warning"
+                            ? "systemOrange"
+                            : "systemTeal"
+                      }
+                      size={28}
+                    />
+                    <VStack alignment="leading" spacing={2}>
+                      <Text font="subheadline" fontWeight="medium" foregroundStyle="label">
+                        {activeTeam.membershipName || "开发者会员有效期"}
+                      </Text>
+                      <Text font="caption2" foregroundStyle="secondaryLabel">
+                        {effMembExp > 0
+                          ? `到期日 ${membStatus.dateStr} · 应用续期上限同步受此日期约束`
+                          : "按签名证书与描述文件最短有效期自动校准"}
+                      </Text>
+                    </VStack>
+                    <Spacer />
+                    <StatusPill label={membStatus.pillLabel} tone={membStatus.tone} />
+                  </HStack>
+                );
+              })()
+            ) : null}
           </Section>
         ) : null}
 
@@ -474,41 +544,43 @@ export function AppleAccountPage({ onAccountChanged }: AppleAccountPageProps) {
               </HStack>
             </Button>
 
-            {certs.map((c) => (
-              <HStack key={c.serial} spacing={10} padding={{ vertical: 3 }}>
-                <SettingsIconBadge
-                  systemName="checkmark.seal.fill"
-                  tint={c.current ? "systemGreen" : "systemGray"}
-                  size={32}
-                />
-                <VStack alignment="leading" spacing={3}>
-                  <HStack spacing={6}>
-                    <Text font="subheadline" fontWeight="semibold">
-                      {c.name}
+            {certs.map((c) => {
+              const certStat = formatCertOrMembershipStatus(c.expires);
+              return (
+                <HStack key={c.serial} spacing={10} padding={{ vertical: 3 }}>
+                  <SettingsIconBadge
+                    systemName="checkmark.seal.fill"
+                    tint={c.current ? "systemGreen" : "systemGray"}
+                    size={32}
+                  />
+                  <VStack alignment="leading" spacing={3}>
+                    <HStack spacing={6}>
+                      <Text font="subheadline" fontWeight="semibold">
+                        {c.name}
+                      </Text>
+                      {c.current ? (
+                        <StatusPill label="本机使用中" tone="success" />
+                      ) : null}
+                    </HStack>
+                    <Text
+                      font="caption2"
+                      fontDesign="monospaced"
+                      foregroundStyle="secondaryLabel"
+                      lineLimit={1}
+                    >
+                      #{c.serial.slice(-8)} · 到期 {c.expires > 0 ? `${certStat.dateStr} (${certStat.pillLabel})` : "未知"}
                     </Text>
-                    {c.current ? (
-                      <StatusPill label="本机使用中" tone="success" />
-                    ) : null}
-                  </HStack>
-                  <Text
-                    font="caption2"
-                    fontDesign="monospaced"
-                    foregroundStyle="secondaryLabel"
-                    lineLimit={1}
-                  >
-                    #{c.serial.slice(-8)} · 到期{" "}
-                    {c.expires > 0 ? new Date(c.expires * 1000).toISOString().slice(0, 10) : "未知"}
-                  </Text>
-                </VStack>
-                <Spacer />
-                <Button
-                  title="吊销"
-                  role="destructive"
-                  disabled={busy}
-                  action={() => void handleRevokeCert(c)}
-                />
-              </HStack>
-            ))}
+                  </VStack>
+                  <Spacer />
+                  <Button
+                    title="吊销"
+                    role="destructive"
+                    disabled={busy}
+                    action={() => void handleRevokeCert(c)}
+                  />
+                </HStack>
+              );
+            })}
           </Section>
         ) : null}
 
