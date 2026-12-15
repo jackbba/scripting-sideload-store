@@ -53,6 +53,8 @@ export interface DevCert {
   key: RsaPrivateKey;
   serial: string;
   machineId: string;
+  /** 证书到期时间（Unix 秒，取自门户 expirationDate 或 X.509 notAfter）。 */
+  expires: number;
 }
 
 export interface CertSummary {
@@ -68,6 +70,10 @@ export interface DeveloperTeam {
   kind: string;
   /** true = 免费 Apple ID 个人签名团队；false = 付费 Apple Developer Program / 企业团队（不套免费限制）。 */
   free: boolean;
+  /** 付费开发者会员到期时间（Unix 秒）；免费团队或未返回固定到期日时为 0。 */
+  membershipExpires: number;
+  /** 会员计划名称（如 "Apple Developer Program"）。 */
+  membershipName?: string;
 }
 
 export interface PortalAppId {
@@ -95,11 +101,82 @@ function dateFieldSeconds(v: PlistNode | undefined): number {
     const ms = v.getTime();
     return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
   }
+  if (typeof v === "number" && Number.isFinite(v) && v > 0) {
+    return v > 1e12 ? Math.floor(v / 1000) : v > 1e8 ? Math.floor(v) : 0;
+  }
   if (typeof v === "string" && v.trim().length > 0) {
     const ms = parsePlistDate(v).getTime();
     return Number.isFinite(ms) && ms > 0 ? Math.floor(ms / 1000) : 0;
   }
   return 0;
+}
+
+const MEMBERSHIP_DATE_KEYS = [
+  "dateExpire",
+  "expirationDate",
+  "expireDate",
+  "dateExpires",
+  "expiresAt",
+  "endDate",
+  "membershipExpirationDate",
+] as const;
+
+function firstDateSeconds(d: PlistDict, keys: readonly string[]): number {
+  for (const k of keys) {
+    const sec = dateFieldSeconds(d[k]);
+    if (sec > 0) return sec;
+  }
+  return 0;
+}
+
+/** 从 `listTeams` 团队字典中提取付费开发者会员到期时间与计划名（免费团队返回 0）。 */
+export function extractTeamMembershipInfo(
+  t: PlistDict,
+  isFree: boolean
+): { membershipExpires: number; membershipName?: string } {
+  if (isFree) return { membershipExpires: 0 };
+
+  const memberships = dictList(t, "memberships");
+  let bestActiveExp = 0;
+  let bestAnyExp = 0;
+  let bestName: string | undefined;
+
+  for (const m of memberships) {
+    const name = strField(m, "name").trim();
+    const status = strField(m, "status").trim().toLowerCase();
+    if (name.toLowerCase().includes("free")) continue;
+    if (status.includes("neverexpire")) {
+      if (!bestName && name) bestName = name;
+      continue;
+    }
+    const exp = firstDateSeconds(m, MEMBERSHIP_DATE_KEYS);
+    const isActive = !status || status === "active" || status === "valid";
+    if (isActive && exp > bestActiveExp) {
+      bestActiveExp = exp;
+      if (name) bestName = name;
+    }
+    if (exp > bestAnyExp) {
+      bestAnyExp = exp;
+      if (!bestName && name) bestName = name;
+    }
+  }
+
+  let chosenExp = bestActiveExp > 0 ? bestActiveExp : bestAnyExp;
+  if (chosenExp === 0) {
+    chosenExp = firstDateSeconds(t, MEMBERSHIP_DATE_KEYS);
+  }
+  if (chosenExp === 0 && isPlistDict(t.currentTeamMember)) {
+    chosenExp = firstDateSeconds(t.currentTeamMember, MEMBERSHIP_DATE_KEYS);
+  }
+
+  debugLog(
+    "portal",
+    `team type=${strField(t, "type")} free=${isFree} memberships=${memberships.length} keys=[${memberships
+      .map((m) => Object.keys(m).join(","))
+      .join("|")}] membershipExpires=${chosenExp}`
+  );
+
+  return { membershipExpires: chosenExp, membershipName: bestName };
 }
 
 const BINARY_JSON_KEYS = new Set(["certContent", "encodedProfile", "csrContent"]);
@@ -216,11 +293,25 @@ function parseAppIdDict(d: PlistDict): PortalAppId {
 function makeDevCert(c: PlistDict, content: Uint8Array, key: RsaPrivateKey): DevCert {
   const s1 = strField(c, "serialNumber");
   const serial = s1.length > 0 ? s1 : strField(c, "serialNum");
+  let notAfter = 0;
+  try {
+    notAfter = der.certInfo(content).notAfter;
+  } catch {
+    notAfter = 0;
+  }
+  const parsedExp = dateFieldSeconds(c.expirationDate);
+  const expires =
+    parsedExp > 0 && notAfter > 0
+      ? Math.min(parsedExp, notAfter)
+      : parsedExp > 0
+        ? parsedExp
+        : notAfter;
   return {
     der: content,
     key,
     serial,
     machineId: strField(c, "machineId"),
+    expires,
   };
 }
 
@@ -322,12 +413,18 @@ export class DeveloperPortal {
 
   async listTeams(): Promise<DeveloperTeam[]> {
     const r = await this.call("listTeams", null);
-    return dictList(r, "teams").map((t) => ({
-      id: strField(t, "teamId"),
-      name: strField(t, "name"),
-      kind: strField(t, "type"),
-      free: isFreeTeamDict(t),
-    }));
+    return dictList(r, "teams").map((t) => {
+      const free = isFreeTeamDict(t);
+      const { membershipExpires, membershipName } = extractTeamMembershipInfo(t, free);
+      return {
+        id: strField(t, "teamId"),
+        name: strField(t, "name"),
+        kind: strField(t, "type"),
+        free,
+        membershipExpires,
+        membershipName,
+      };
+    });
   }
 
   async ensureDevice(teamId: string, udid: string, deviceName: string): Promise<void> {
@@ -383,12 +480,18 @@ export class DeveloperPortal {
   async ensureDevelopmentCert(teamId: string): Promise<DevCert> {
     const key = await loadOrCreateSigningKeyAsync();
     const pubPkcs1 = encodePkcs1PublicKeyDer(key);
+    const nowSec = Math.floor(Date.now() / 1000);
     for (const c of await this.certificates(teamId)) {
       if (c.certContent instanceof Uint8Array) {
         try {
           const info = der.certInfo(c.certContent);
           if (spkiMatchesKey(info.spki, pubPkcs1)) {
-            return makeDevCert(c, c.certContent, key);
+            const existing = makeDevCert(c, c.certContent, key);
+            // 跳过门户列表中已过期的旧证书，避免签出启动即报错的无效包
+            if (existing.expires > 0 && existing.expires <= nowSec + 60) {
+              continue;
+            }
+            return existing;
           }
         } catch {
           // ignore
