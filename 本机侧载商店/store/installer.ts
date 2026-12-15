@@ -12,14 +12,22 @@ import { toBase64, toHex, toNodeBuffer } from "../core/bytes";
 import { debugLog } from "../core/debug";
 import { loadPairing } from "../core/pairing";
 import { isPlistDict, type PlistDict } from "../core/plist";
-import { openManagedTunnel, type ManagedDeviceTunnel, type TunnelMode } from "../core/tunnel_session";
-import { resumeAppleSession, type AppleAccount, type GrandSlamClient } from "../apple/gsa";
+import {
+  ApiUnsupportedError,
+  checkRuntimeApiSupport,
+  openManagedTunnel,
+  type TunnelMode,
+} from "../core/tunnel_session";
+import type { DeviceTunnel } from "../core/device_tunnel";
+import { openLoopbackTunnel } from "../device/loopback/tunnel";
+import { loadAppleAccount, resumeAppleSession, type AppleAccount, type GrandSlamClient } from "../apple/gsa";
 import {
   CERTS_FULL,
   DeveloperPortal,
   FREE_APP_IDS_LIMIT,
   MACHINE_NAME,
   PortalError,
+  type CertSummary,
   type DevCert,
   type DeveloperTeam,
   type PortalAppId,
@@ -54,7 +62,7 @@ import {
   type StoreApp,
   type StoreVersion,
 } from "./catalog";
-import { dataDir, dataPath, readJsonFile, writeJsonFile } from "./paths";
+import { dataDir, dataPath, readJsonFile, sharedDataPath, writeJsonFile } from "./paths";
 import { withKeepAlive } from "../utils/keepalive";
 import {
   isTaskCancelledError,
@@ -74,9 +82,12 @@ export interface StoreSettings {
   selectedTeamId: string;
   selectedTeamFree?: boolean;
   selectedTeamName?: string;
+  selectedTeamMembershipExpires?: number;
   defaultRemoveExtensions: boolean;
   defaultIncreasedMemory: boolean;
   reuseExtensionAppIds: boolean;
+  autoRefreshEnabled: boolean;
+  autoRefreshThresholdDays: number;
 }
 
 const DEFAULT_SETTINGS: StoreSettings = {
@@ -86,13 +97,22 @@ const DEFAULT_SETTINGS: StoreSettings = {
   defaultRemoveExtensions: false,
   defaultIncreasedMemory: false,
   reuseExtensionAppIds: false,
+  autoRefreshEnabled: true,
+  autoRefreshThresholdDays: 3,
 };
 
 export function loadStoreSettings(): StoreSettings {
   const saved = readJsonFile<Partial<StoreSettings>>(dataPath("settings.json"), {});
+  const rawThreshold =
+    typeof saved.autoRefreshThresholdDays === "number" ? saved.autoRefreshThresholdDays : 3;
+  const thresholdDays =
+    rawThreshold >= 1 && rawThreshold <= 6 ? Math.round(rawThreshold) : DEFAULT_SETTINGS.autoRefreshThresholdDays;
   return {
     tunnelMode:
-      saved.tunnelMode === "builtIn" || saved.tunnelMode === "proxyApp" || saved.tunnelMode === "auto"
+      saved.tunnelMode === "builtIn" ||
+      saved.tunnelMode === "proxyApp" ||
+      saved.tunnelMode === "loopback" ||
+      saved.tunnelMode === "auto"
         ? saved.tunnelMode
         : DEFAULT_SETTINGS.tunnelMode,
     reflectHost:
@@ -104,15 +124,100 @@ export function loadStoreSettings(): StoreSettings {
       typeof saved.selectedTeamFree === "boolean" ? saved.selectedTeamFree : undefined,
     selectedTeamName:
       typeof saved.selectedTeamName === "string" ? saved.selectedTeamName : undefined,
+    selectedTeamMembershipExpires:
+      typeof saved.selectedTeamMembershipExpires === "number" && saved.selectedTeamMembershipExpires > 0
+        ? saved.selectedTeamMembershipExpires
+        : undefined,
     defaultRemoveExtensions: Boolean(saved.defaultRemoveExtensions),
     defaultIncreasedMemory: Boolean(saved.defaultIncreasedMemory),
     reuseExtensionAppIds: Boolean(saved.reuseExtensionAppIds),
+    autoRefreshEnabled:
+      typeof saved.autoRefreshEnabled === "boolean"
+        ? saved.autoRefreshEnabled
+        : DEFAULT_SETTINGS.autoRefreshEnabled,
+    autoRefreshThresholdDays: thresholdDays,
   };
+}
+
+export interface AutoRefreshSharedSnapshot {
+  enabled: boolean;
+  thresholdDays: number;
+  managedCount: number;
+  earliestExpires: number;
+  earliestAppName: string;
+  hasSetup: boolean;
+  lastAttemptAt: number;
+  lastSuccessAt: number;
+  lastResultSummary: string;
+}
+
+export function loadAutoRefreshSnapshot(): AutoRefreshSharedSnapshot {
+  const fallback: AutoRefreshSharedSnapshot = {
+    enabled: true,
+    thresholdDays: 3,
+    managedCount: 0,
+    earliestExpires: 0,
+    earliestAppName: "",
+    hasSetup: false,
+    lastAttemptAt: 0,
+    lastSuccessAt: 0,
+    lastResultSummary: "",
+  };
+  return {
+    ...fallback,
+    ...readJsonFile<Partial<AutoRefreshSharedSnapshot>>(
+      sharedDataPath("auto-refresh-state.json"),
+      fallback
+    ),
+  };
+}
+
+export function syncAutoRefreshSnapshot(
+  patch?: Partial<
+    Pick<AutoRefreshSharedSnapshot, "lastAttemptAt" | "lastSuccessAt" | "lastResultSummary">
+  >
+): AutoRefreshSharedSnapshot {
+  const prev = loadAutoRefreshSnapshot();
+  const settings = loadStoreSettings();
+  const records = readJsonFile<InstalledAppRecord[]>(dataPath("installed.json"), []);
+  const timed = records.filter((r) => r.expires > 0);
+  let earliestExpires = 0;
+  let earliestAppName = "";
+  for (const r of timed) {
+    if (earliestExpires === 0 || r.expires < earliestExpires) {
+      earliestExpires = r.expires;
+      earliestAppName = r.name;
+    }
+  }
+  // 配对不一定在商店自己手里：走「回环」借道时，配对凭据在回环的 Keychain 里，
+  // 商店这边没有本地配对记录也算「已具备续期条件」。
+  const apiSupport = checkRuntimeApiSupport();
+  const loopbackUsable =
+    settings.tunnelMode === "loopback" ||
+    (settings.tunnelMode === "auto" && !apiSupport.supported);
+  const next: AutoRefreshSharedSnapshot = {
+    enabled: settings.autoRefreshEnabled,
+    thresholdDays: settings.autoRefreshThresholdDays,
+    managedCount: records.length,
+    earliestExpires,
+    earliestAppName,
+    hasSetup: Boolean((loadPairing() || loopbackUsable) && loadAppleAccount()),
+    lastAttemptAt: patch?.lastAttemptAt ?? prev.lastAttemptAt,
+    lastSuccessAt: patch?.lastSuccessAt ?? prev.lastSuccessAt,
+    lastResultSummary: patch?.lastResultSummary ?? prev.lastResultSummary,
+  };
+  writeJsonFile(sharedDataPath("auto-refresh-state.json"), next);
+  return next;
 }
 
 export function saveStoreSettings(patch: Partial<StoreSettings>): StoreSettings {
   const next = { ...loadStoreSettings(), ...patch };
   writeJsonFile(dataPath("settings.json"), next);
+  try {
+    syncAutoRefreshSnapshot();
+  } catch {
+    // ignore in non-app environments
+  }
   return next;
 }
 
@@ -125,6 +230,8 @@ export interface SigningUserOptions {
   reuseMainAppId?: string;
 }
 
+export type ExpiryLimitSource = "profile" | "cert" | "membership";
+
 export interface InstalledAppRecord {
   bundleId: string; // 实际安装到设备上的标识符（含 .TEAMID）
   originalId: string;
@@ -134,7 +241,12 @@ export interface InstalledAppRecord {
   ipaPath: string;
   teamId: string;
   teamFree: boolean;
-  expires: number; // Unix 秒；付费团队若无过期则为 0 或一年后
+  /** 真实有效截止时间（Unix 秒）= min(描述文件到期, 签名证书到期, 开发者会员到期)。 */
+  expires: number;
+  profileExpires?: number;
+  certExpires?: number;
+  membershipExpires?: number;
+  expiryLimitedBy?: ExpiryLimitSource;
   installedAt: number;
   options: SigningUserOptions;
   iconUrl: string;
@@ -150,12 +262,132 @@ export interface InstalledAppRecord {
   lcCertSerial?: string;
 }
 
+/**
+ * 计算应用的真实有效截止时间（木桶最短板法则）：
+ * - 描述文件 ExpirationDate
+ * - 当前开发证书 X.509 notAfter（证书早于描述文件过期时 iOS 内核会拒绝启动）
+ * - 付费开发者会员 dateExpire（会员到期未续订时 Apple 会冻结团队描述文件）
+ *   同时兼容 Apple 在服务端已将付费团队描述文件截断至会员到期日但子成员未返回 dateExpire 的情形。
+ */
+export function computeEffectiveAppExpiry(params: {
+  profileExpires: number;
+  certExpires: number;
+  membershipExpires: number;
+  teamFree: boolean;
+  nowSec?: number;
+}): {
+  expires: number;
+  inferredMembershipExpires: number;
+  limitedBy: ExpiryLimitSource;
+} {
+  const now = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const prof = params.profileExpires > 0 ? params.profileExpires : 0;
+  const cert = params.certExpires > 0 ? params.certExpires : 0;
+  // 若会员到期日已过但 Apple 仍签发了未来有效的描述文件（如自动续费扣款宽限期），不强行置为已过期
+  const futureMemb =
+    !params.teamFree && params.membershipExpires > now ? params.membershipExpires : 0;
+
+  // 若付费团队 listTeams 未返回 dateExpire，但新签描述文件比证书早到期超过 7 天且不足 350 天，说明 Apple 服务端按会员到期日截断了描述文件
+  const inferredMemb =
+    futureMemb > 0
+      ? futureMemb
+      : !params.teamFree &&
+          prof > now &&
+          prof < now + 350 * 86400 &&
+          (cert === 0 || prof < cert - 7 * 86400)
+        ? prof
+        : 0;
+
+  const positives = [prof, cert, inferredMemb].filter((v) => v > 0);
+  const effective = positives.length > 0 ? Math.min(...positives) : 0;
+
+  if (params.teamFree) {
+    const byCert = cert > 0 && prof > 0 && cert < prof - 3600;
+    return {
+      expires: effective,
+      inferredMembershipExpires: 0,
+      limitedBy: byCert ? "cert" : "profile",
+    };
+  }
+
+  const nearFullYear = now + 358 * 86400;
+  if (
+    inferredMemb > 0 &&
+    inferredMemb < nearFullYear &&
+    effective <= inferredMemb + 2 * 86400 &&
+    (cert === 0 || inferredMemb <= cert + 2 * 86400)
+  ) {
+    return {
+      expires: effective,
+      inferredMembershipExpires: inferredMemb,
+      limitedBy: "membership",
+    };
+  }
+  if (cert > 0 && cert < nearFullYear && effective <= cert + 2 * 86400) {
+    return {
+      expires: effective,
+      inferredMembershipExpires: inferredMemb,
+      limitedBy: "cert",
+    };
+  }
+  return {
+    expires: effective,
+    inferredMembershipExpires: inferredMemb,
+    limitedBy: "profile",
+  };
+}
+
+/** 用最新的团队会员到期日与证书列表同步校准本地已托管记录的有效天数（打开账号页时即可即时校准）。 */
+export function syncInstalledRecordsWithTeamAndCerts(
+  team: DeveloperTeam,
+  certs: readonly CertSummary[]
+): boolean {
+  const records = loadInstalledRecords();
+  let changed = false;
+  for (const rec of records) {
+    if (rec.teamId !== team.id) continue;
+    const matchedCert =
+      certs.find((c) => rec.certSerial && c.serial === rec.certSerial) ??
+      certs.find((c) => c.current);
+    const rawProfileExp = rec.profileExpires && rec.profileExpires > 0 ? rec.profileExpires : rec.expires;
+    const certExp = matchedCert?.expires || rec.certExpires || 0;
+    const calc = computeEffectiveAppExpiry({
+      profileExpires: rawProfileExp,
+      certExpires: certExp,
+      membershipExpires: team.membershipExpires,
+      teamFree: team.free,
+    });
+    if (
+      rec.expires !== calc.expires ||
+      rec.expiryLimitedBy !== calc.limitedBy ||
+      rec.certExpires !== (certExp || undefined) ||
+      rec.membershipExpires !== (calc.inferredMembershipExpires || undefined)
+    ) {
+      rec.profileExpires = rawProfileExp;
+      rec.certExpires = certExp || undefined;
+      rec.membershipExpires = calc.inferredMembershipExpires || undefined;
+      rec.expires = calc.expires;
+      rec.expiryLimitedBy = calc.limitedBy;
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveInstalledRecords(records);
+  }
+  return changed;
+}
+
 export function loadInstalledRecords(): InstalledAppRecord[] {
   return readJsonFile<InstalledAppRecord[]>(dataPath("installed.json"), []);
 }
 
 export function saveInstalledRecords(list: InstalledAppRecord[]): void {
   writeJsonFile(dataPath("installed.json"), list);
+  try {
+    syncAutoRefreshSnapshot();
+  } catch {
+    // ignore in non-app environments
+  }
 }
 
 // ── 中断断点恢复状态机 ──────────────────────────────────────────────────────
@@ -449,50 +681,46 @@ export async function selectDeveloperTeam(
     throw new Error("该 Apple ID 下未找到任何开发者团队，请先使用此账号登录一次 Xcode 或同意 Apple 开发者协议。");
   }
   const settings = loadStoreSettings();
+  const persistTeamSelection = (chosen: DeveloperTeam) => {
+    saveStoreSettings({
+      selectedTeamId: chosen.id,
+      selectedTeamFree: chosen.free,
+      selectedTeamName: chosen.name,
+      selectedTeamMembershipExpires: chosen.membershipExpires || undefined,
+    });
+  };
   if (settings.selectedTeamId) {
     const matched = teams.find((t) => t.id === settings.selectedTeamId);
     if (matched) {
-      saveStoreSettings({
-        selectedTeamId: matched.id,
-        selectedTeamFree: matched.free,
-        selectedTeamName: matched.name,
-      });
+      persistTeamSelection(matched);
       return matched;
     }
   }
   // 优先自动选择付费团队（若存在且未手动指定）
   if (teams.length === 1) {
-    saveStoreSettings({
-      selectedTeamId: teams[0].id,
-      selectedTeamFree: teams[0].free,
-      selectedTeamName: teams[0].name,
-    });
+    persistTeamSelection(teams[0]);
     return teams[0];
   }
   if (askChoice) {
-    const labels = teams.map(
-      (t) => `${t.name} (${t.free ? "免费个人团队" : "付费开发者团队"} · ${t.id})`
-    );
+    const labels = teams.map((t) => {
+      const membSuffix =
+        !t.free && t.membershipExpires > 0
+          ? ` · 会员至 ${formatUnixDate(t.membershipExpires)}`
+          : "";
+      return `${t.name} (${t.free ? "免费个人团队" : "付费开发者团队"}${membSuffix} · ${t.id})`;
+    });
     const picked = await askChoice("选择签名团队", "检测到多个开发者团队，请选择用于侧载签名的团队：", [
       ...labels,
       "取消",
     ]);
     const idx = picked ? labels.indexOf(picked) : -1;
     if (idx >= 0) {
-      saveStoreSettings({
-        selectedTeamId: teams[idx].id,
-        selectedTeamFree: teams[idx].free,
-        selectedTeamName: teams[idx].name,
-      });
+      persistTeamSelection(teams[idx]);
       return teams[idx];
     }
   }
   const paidFirst = teams.find((t) => !t.free) ?? teams[0];
-  saveStoreSettings({
-    selectedTeamId: paidFirst.id,
-    selectedTeamFree: paidFirst.free,
-    selectedTeamName: paidFirst.name,
-  });
+  persistTeamSelection(paidFirst);
   return paidFirst;
 }
 
@@ -513,7 +741,7 @@ interface SharedInstallContext {
 }
 
 async function buildSharedContext(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   askChoice: ChoiceAsker,
   onStatus?: (msg: string) => void,
   ctrl?: TaskController
@@ -557,6 +785,7 @@ async function buildSharedContext(
           selectedTeamId: matched.id,
           selectedTeamFree: matched.free,
           selectedTeamName: matched.name,
+          selectedTeamMembershipExpires: matched.membershipExpires || undefined,
         });
       }
     } catch (e) {
@@ -712,6 +941,10 @@ async function prepareAndSignIpa(params: {
   appName: string;
   version: string;
   expires: number;
+  profileExpires: number;
+  certExpires: number;
+  membershipExpires: number;
+  expiryLimitedBy: ExpiryLimitSource;
   bundleIds: Record<string, string>;
   increasedMemory: boolean;
   kind: EcosystemAppKind;
@@ -953,13 +1186,29 @@ async function prepareAndSignIpa(params: {
     );
   });
 
+  const rawProfileExpires = minExpires === Number.MAX_SAFE_INTEGER ? 0 : minExpires;
+  const certExpires = shared.cert.expires || leafInfo.notAfter || 0;
+  const expiryCalc = computeEffectiveAppExpiry({
+    profileExpires: rawProfileExpires,
+    certExpires,
+    membershipExpires: shared.team.membershipExpires,
+    teamFree: shared.team.free,
+  });
+  if (!shared.team.free && expiryCalc.inferredMembershipExpires > 0 && !shared.team.membershipExpires) {
+    saveStoreSettings({ selectedTeamMembershipExpires: expiryCalc.inferredMembershipExpires });
+  }
+
   return {
     signedIpaPath,
     mainId: idMap[main.dir],
     originalId: originalMainId,
     appName: main.name,
     version: main.version,
-    expires: minExpires === Number.MAX_SAFE_INTEGER ? 0 : minExpires,
+    expires: expiryCalc.expires,
+    profileExpires: rawProfileExpires,
+    certExpires,
+    membershipExpires: expiryCalc.inferredMembershipExpires,
+    expiryLimitedBy: expiryCalc.limitedBy,
     bundleIds: idMap,
     increasedMemory: hasIncreasedMemory,
     kind: detectEcosystemAppKind(originalMainId, sideStoreInside),
@@ -970,14 +1219,33 @@ async function prepareAndSignIpa(params: {
 // ── 高层编排：安装 / 更新 / 断点续装 / 秒级刷新 / 前台对账 ──────────────────
 
 export async function withDefaultTunnel<T>(
-  work: (tunnel: ManagedDeviceTunnel) => Promise<T>,
+  work: (tunnel: DeviceTunnel) => Promise<T>,
   onStatus?: (msg: string) => void
 ): Promise<T> {
   const settings = loadStoreSettings();
-  const tunnel = await openManagedTunnel({
-    endpoint: { host: settings.reflectHost, mode: settings.tunnelMode },
-    onStatus,
-  });
+  let tunnel: DeviceTunnel;
+  if (settings.tunnelMode === "loopback") {
+    tunnel = await openLoopbackTunnel(onStatus);
+  } else {
+    const support = checkRuntimeApiSupport();
+    if (!support.supported) {
+      // 本机 Scripting 没有原生开发者通道 API：auto 模式自动改走「回环」借道，
+      // 显式选择内置/代理模式时仍然报错——那是用户明确要求的通路。
+      if (settings.tunnelMode === "auto") {
+        onStatus?.(
+          `本机 Scripting 缺少开发者通道 API（${support.missing.join("、")}），改用「回环」借道…`
+        );
+        tunnel = await openLoopbackTunnel(onStatus);
+      } else {
+        throw new ApiUnsupportedError(support.missing);
+      }
+    } else {
+      tunnel = await openManagedTunnel({
+        endpoint: { host: settings.reflectHost, mode: settings.tunnelMode },
+        onStatus,
+      });
+    }
+  }
   try {
     return await work(tunnel);
   } finally {
@@ -1044,6 +1312,10 @@ export async function installStoreOrLocalApp(params: {
           teamId: shared.team.id,
           teamFree: shared.team.free,
           expires: prepared.expires,
+          profileExpires: prepared.profileExpires || undefined,
+          certExpires: prepared.certExpires || undefined,
+          membershipExpires: prepared.membershipExpires || undefined,
+          expiryLimitedBy: prepared.expiryLimitedBy,
           installedAt: Math.floor(Date.now() / 1000),
           options,
           iconUrl: app.icon,
@@ -1277,6 +1549,37 @@ export async function refreshAppsOnDevice(params: {
           return { refreshedCount: 0, fullResignedCount: 0, warnings: [] };
         }
 
+        const nowSec = Math.floor(Date.now() / 1000);
+        // 若开发证书本身剩余不足 7 天（且并非受更早的会员到期限制），询问用户是否换新一年证书并完整重签
+        if (
+          shared.cert.expires > 0 &&
+          shared.cert.expires - nowSec <= 7 * 86400 &&
+          (shared.team.free ||
+            shared.team.membershipExpires === 0 ||
+            shared.team.membershipExpires > shared.cert.expires + 2 * 86400)
+        ) {
+          const daysLeft = Math.max(0, Math.floor((shared.cert.expires - nowSec) / 86400));
+          const optRotate = "换新证书并完整重签（推荐）";
+          const optProfileOnly = "暂不换证，仅刷新描述文件";
+          const picked = await askChoice(
+            "开发证书即将到期",
+            `当前签名证书将在 ${daysLeft} 天后到期（${formatUnixDate(shared.cert.expires)}）。仅刷新描述文件无法突破证书本身的到期日；是否立即吊销该临期证书并签发新一年证书，完成完整重签续期（保留应用数据）？`,
+            [optRotate, optProfileOnly, "取消"]
+          );
+          if (!picked || picked === "取消") {
+            throw new TaskCancelledError();
+          }
+          if (picked === optRotate) {
+            onProgress?.("正在更换临期开发证书…", 15);
+            await shared.portal.revokeCertificate(shared.team.id, shared.cert.serial);
+            shared.cert = await obtainDevCertWithUserConsent(
+              shared.portal,
+              shared.team.id,
+              askChoice
+            );
+          }
+        }
+
         // 规划每个应用可否走 misagent 秒级描述文件续期
         const fastPlans = targets.map((entry) => {
           if (!isSignedWithCurrentCert(entry, shared.cert, shared.team.id)) {
@@ -1372,10 +1675,41 @@ export async function refreshAppsOnDevice(params: {
           if (failedReason) {
             needFullResign.push(plan.entry);
           } else {
-            plan.entry.expires = minExp === Number.MAX_SAFE_INTEGER ? 0 : minExp;
+            const rawProfExp = minExp === Number.MAX_SAFE_INTEGER ? 0 : minExp;
+            const expiryCalc = computeEffectiveAppExpiry({
+              profileExpires: rawProfExp,
+              certExpires: shared.cert.expires,
+              membershipExpires: shared.team.membershipExpires,
+              teamFree: shared.team.free,
+              nowSec,
+            });
+            if (
+              !shared.team.free &&
+              expiryCalc.inferredMembershipExpires > 0 &&
+              !shared.team.membershipExpires
+            ) {
+              saveStoreSettings({
+                selectedTeamMembershipExpires: expiryCalc.inferredMembershipExpires,
+              });
+            }
+            plan.entry.profileExpires = rawProfExp || undefined;
+            plan.entry.certExpires = shared.cert.expires || undefined;
+            plan.entry.membershipExpires = expiryCalc.inferredMembershipExpires || undefined;
+            plan.entry.expiryLimitedBy = expiryCalc.limitedBy;
+            plan.entry.expires = expiryCalc.expires;
             plan.entry.certSerial = shared.cert.serial;
             refreshedCount++;
           }
+        }
+
+        if (
+          !shared.team.free &&
+          shared.team.membershipExpires > 0 &&
+          shared.team.membershipExpires <= nowSec
+        ) {
+          warnings.push(
+            `开发者会员到期日 (${formatUnixDate(shared.team.membershipExpires)}) 已过，请确认是否已完成自动续费，以免描述文件被 Apple 置为失效。`
+          );
         }
 
         // 对无法快速刷新的应用，执行完整重签覆盖安装
@@ -1434,6 +1768,10 @@ export async function refreshAppsOnDevice(params: {
               // ignore
             }
             entry.expires = prepared.expires;
+            entry.profileExpires = prepared.profileExpires || undefined;
+            entry.certExpires = prepared.certExpires || undefined;
+            entry.membershipExpires = prepared.membershipExpires || undefined;
+            entry.expiryLimitedBy = prepared.expiryLimitedBy;
             entry.certSerial = prepared.certSerial;
             entry.bundleIds = prepared.bundleIds;
             entry.increasedMemory = prepared.increasedMemory;
