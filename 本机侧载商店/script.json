@@ -1,52 +1,53 @@
 {
-  "name" : "本机侧载商店",
-  "version" : "1.1.1",
+  "icon" : "bag.fill",
+  "runInApp" : true,
   "contributors" : [
 
   ],
-  "author" : {
-    "name" : "dingw110",
-    "email" : null,
-    "homepage" : "https:\/\/github.com\/dingw110\/scripting-sideload-store"
-  },
-  "color" : "rgba(42, 85, 198, 1)",
-  "runInApp" : true,
-  "remoteDefinitionId" : null,
-  "entry" : "index.tsx",
-  "iconImage" : null,
-  "icon" : "bag.fill",
-  "intentInputTypes" : [
-
-  ],
-  "localizedNames" : {
-    "pt" : "",
-    "de" : "",
-    "fr" : "",
-    "ja" : "",
-    "es" : "",
-    "it" : "",
-    "ru" : "",
-    "en" : "Local Sideload Store",
-    "zh" : "本机侧载商店"
-  },
-  "description" : "基于苹果官方本机开发者通道 (RemotePairing \/ RSD) 的纯脚本侧载商店：支持 Apple ID 登录、证书与 App ID 管理、流式 IPA 重签名、秒级免重签续期与 JIT 开启。",
-  "localizedDescriptions" : {
-    "en" : "On-device sideloading store powered by RemotePairing & RSD: Apple ID sign-in, portal management, streaming IPA signing, misagent fast refresh, and JIT.",
-    "fr" : "",
-    "es" : "",
-    "pt" : "",
-    "de" : "",
-    "it" : "",
-    "zh" : "基于苹果官方本机开发者通道 (RemotePairing \/ RSD) 的纯脚本侧载商店：支持 Apple ID 登录、证书与 App ID 管理、流式 IPA 重签名、秒级免重签续期与 JIT 开启。",
-    "ru" : "",
-    "ja" : ""
-  },
   "permissions" : [
     "vpn",
     "localDevVPN"
   ],
   "remoteResource" : {
-    "url" : "https:\/\/raw.githubusercontent.com\/dingw110\/scripting-sideload-store\/main\/dist\/LocalSideloadStore.zip",
-    "autoUpdateInterval" : 3600
-  }
+    "hash" : "caa41bb43d1156c6f2d579a47dc7f232",
+    "autoUpdateInterval" : 3600,
+    "url" : "https:\/\/raw.githubusercontent.com\/jackbba\/scripting-sideload-store\/main\/dist\/LocalSideloadStore.zip"
+  },
+  "entry" : "index.tsx",
+  "localizedNames" : {
+    "fr" : "",
+    "de" : "",
+    "it" : "",
+    "pt" : "",
+    "en" : "Local Sideload Store",
+    "es" : "",
+    "ja" : "",
+    "ru" : "",
+    "zh" : "本机侧载商店"
+  },
+  "iconImage" : null,
+  "remoteDefinitionId" : null,
+  "localizedDescriptions" : {
+    "ru" : "",
+    "en" : "On-device sideloading store powered by RemotePairing & RSD: Apple ID sign-in, portal management, streaming IPA signing, misagent fast refresh, and JIT.",
+    "it" : "",
+    "zh" : "基于苹果官方本机开发者通道 (RemotePairing \/ RSD) 的纯脚本侧载商店：支持 Apple ID 登录、证书与 App ID 管理、流式 IPA 重签名、秒级免重签续期与 JIT 开启。",
+    "pt" : "",
+    "ja" : "",
+    "es" : "",
+    "de" : "",
+    "fr" : ""
+  },
+  "color" : "rgba(42, 85, 198, 1)",
+  "intentInputTypes" : [
+    "Text"
+  ],
+  "author" : {
+    "homepage" : "https:\/\/github.com\/jackbba\/scripting-sideload-store",
+    "name" : "dingw110",
+    "email" : null
+  },
+  "name" : "本机侧载商店",
+  "description" : "基于苹果官方本机开发者通道 (RemotePairing \/ RSD) 的纯脚本侧载商店：支持 Apple ID 登录、证书与 App ID 管理、流式 IPA 重签名、秒级免重签续期与 JIT 开启。",
+  "version" : "1.3.0"
 }
