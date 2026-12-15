@@ -44,9 +44,11 @@ import {
   loadInstallCheckpoint,
   loadInstalledRecords,
   reconcileInstalledAppsWithDevice,
+  syncAutoRefreshSnapshot,
   type InstallCheckpoint,
   type InstalledAppRecord,
 } from "./store/installer";
+import { executeSilentAutoRefresh } from "./utils/auto_refresh";
 import { isTaskCancelledError, TaskController } from "./utils/task_control";
 
 const IS_HOME_TAB = Script.env === "home_screen";
@@ -184,6 +186,11 @@ export function App() {
   }
 
   useEffect(() => {
+    try {
+      syncAutoRefreshSnapshot();
+    } catch {
+      // ignore
+    }
     void doRefreshCatalog();
     // 启动时若已有配对，静默与本机同步一次（清理桌面已删应用并识别本机侧载应用）
     triggerSilentReconcile(true);
@@ -240,6 +247,8 @@ export function App() {
           }}
         />
       ),
+    }).then(() => {
+      reloadLocalInstallState();
     });
   }
 
@@ -320,6 +329,19 @@ export function App() {
 }
 
 async function runFromScriptList() {
+  const qpAction =
+    typeof Script.queryParameters?.action === "string"
+      ? Script.queryParameters.action.trim().toLowerCase()
+      : "";
+  if (qpAction === "auto_refresh" || qpAction === "force_refresh") {
+    const outcome = await executeSilentAutoRefresh({
+      force: qpAction === "force_refresh",
+      notifyOnSuccess: true,
+    });
+    Script.exit(outcome.message);
+    return;
+  }
+
   await Navigation.present({
     element: <App />,
     modalPresentationStyle: "fullScreen",
