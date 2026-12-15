@@ -1,4 +1,4 @@
-// 基于 Scripting `DeviceServices` + `ManagedDeviceTunnel` 的核心设备服务协议实现：
+// 基于 Scripting `DeviceServices` + `DeviceTunnel` 的核心设备服务协议实现：
 // - `lockdown` (`com.apple.mobile.lockdown.remote.trusted`)：读取本机 UDID、设备名、系统版本、开发者模式状态
 // - `installation_proxy` (`com.apple.mobile.installation_proxy.shim.remote`)：安装、列出已装应用、卸载
 // - `afc` (`com.apple.afc.shim.remote`)：流式上传已签名 IPA 到 `/PublicStaging` 及安装后自动清理
@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import { debugLog } from "../core/debug";
 import { exportRemoteOnlyXml, type PairingRecord } from "../core/pairing";
 import { asNumber, decodePlist, encodeXmlPlistBytes, isPlistDict, type PlistDict } from "../core/plist";
-import type { ManagedDeviceTunnel } from "../core/tunnel_session";
+import type { DeviceTunnel } from "../core/device_tunnel";
 import { randomBytes } from "../sign/crypto_pure";
 import { toHex, toNodeBuffer } from "../core/bytes";
 import { dataPath } from "../store/paths";
@@ -57,7 +57,7 @@ export interface DeviceInstalledApp {
 }
 
 async function resolveFirstAvailableService(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   candidates: readonly string[]
 ): Promise<string> {
   const map = await tunnel.listServices(false);
@@ -123,7 +123,7 @@ export function isSideloadedDeviceApp(app: DeviceInstalledApp): boolean {
 }
 
 /** 读取本机 UDID、设备名称、iOS 版本与开发者模式开关状态。 */
-export async function getDeviceBasicInfo(tunnel: ManagedDeviceTunnel): Promise<DeviceBasicInfo> {
+export async function getDeviceBasicInfo(tunnel: DeviceTunnel): Promise<DeviceBasicInfo> {
   const svcName = await resolveFirstAvailableService(tunnel, LOCKDOWN_SERVICES);
   return await tunnel.withPlistService(svcName, async (svc) => {
     const getVal = async (domain: string | null, key: string | null): Promise<unknown> => {
@@ -155,7 +155,7 @@ export async function getDeviceBasicInfo(tunnel: ManagedDeviceTunnel): Promise<D
 
 /** 列出设备上所有用户级应用（User Applications）。 */
 export async function listInstalledUserApps(
-  tunnel: ManagedDeviceTunnel
+  tunnel: DeviceTunnel
 ): Promise<DeviceInstalledApp[]> {
   return await tunnel.withPlistService(
     INSTALL_PROXY_SERVICE,
@@ -225,7 +225,7 @@ export async function listInstalledUserApps(
  * 注意：上传与安装串行分阶段执行，确保同一时刻仅占用 1 条 RSD 连接，且安装结束后必定清理暂存包。
  */
 export async function installSignedIpaToDevice(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   localSignedIpaPath: string,
   onProgress?: (stage: string, percent: number) => void,
   ctrl?: TaskController
@@ -380,7 +380,7 @@ export async function installSignedIpaToDevice(
 
 /** 从设备卸载指定 Bundle ID 的应用。 */
 export async function uninstallAppFromDevice(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   bundleId: string
 ): Promise<void> {
   await tunnel.withPlistService(
@@ -408,7 +408,7 @@ export async function uninstallAppFromDevice(
 
 /** 通过 `misagent` 直接安装新的 `.mobileprovision` 描述文件（无需重签和重传 IPA 即可续期 7 天）。 */
 export async function installProvisioningProfile(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   profileBytes: Uint8Array
 ): Promise<void> {
   await tunnel.withPlistService(MISAGENT_SERVICE, async (svc) => {
@@ -450,7 +450,7 @@ function parentDirsOf(remotePath: string): string[] {
  * - StikDebug：`/Documents/pairingFile.plist`
  */
 export async function placePairingFileInAppContainer(
-  tunnel: ManagedDeviceTunnel,
+  tunnel: DeviceTunnel,
   installedBundleId: string,
   kind: EcosystemAppKind,
   record: PairingRecord
