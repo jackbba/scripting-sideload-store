@@ -1,10 +1,10 @@
 {
   "name": "本机侧载商店",
-  "version": "1.1.1",
-  "publishedAt": "2026-11-28T10:05:03.294Z",
-  "size": 249779,
-  "sha256": "4b6cf7037d71b3951fb69720c896eb93eb2ca3fc71b458e4ede799aa97405ede",
-  "downloadUrl": "https://raw.githubusercontent.com/dingw110/scripting-sideload-store/main/dist/LocalSideloadStore.zip",
-  "releaseUrl": "https://github.com/dingw110/scripting-sideload-store/releases/tag/v1.1.1",
-  "changelog": "1. 精简「我的应用」界面：移除重复的「秒级全部续期」按钮，仅保留右上角「全部续期」\n2. 将「刷新对账」简化为「刷新」，概览卡副标题优化为「免重签续期」\n3. 修复 Nightly 等非数字版本号前缀多出字母 v（如 vnightly）的显示细节"
+  "version": "1.3.0",
+  "publishedAt": "2026-12-15T05:00:00.000Z",
+  "size": 289306,
+  "sha256": "1237d700c712af8390a32ffc94e0d5e48d2e19d1e0e9dda62c83193fd90549cf",
+  "downloadUrl": "https://raw.githubusercontent.com/jackbba/scripting-sideload-store/main/dist/LocalSideloadStore.zip",
+  "releaseUrl": "https://github.com/jackbba/scripting-sideload-store/releases/tag/v1.3.0",
+  "changelog": "1. 新增「回环脚本借道」通道：本机 Scripting 缺少原生开发者接口（无 VPN / DeviceServices.openRSDSession）时，自动借用「回环」脚本已配对的隧道，通过一次性本机通道访问同一批 RSD 设备服务，免重签续签（misagent）、已装应用列表（installation_proxy）、IPA 上传与安装（afc）全部可用\n2. 新增 DeviceTunnel 抽象层：原生 RSD 隧道与回环借道隧道同形实现，设备服务层与业务逻辑零改动；「自动识别」模式在缺少原生接口时自动降级到回环借道\n3. 回环借道下补齐脚本实现的 AFC 读写（FILE_READ = 0x0F + handle/size 请求体），SideStore / AltStore / StikDebug 配对文件注入所需的容器读写恢复可用\n4. 续签自检与提示全面适配：诊断报告新增「回环脚本」状态行并实测真实通道；缺少原生接口时不再误报环境错误；配对页改为引导到「回环」完成配对\n5. 更新源与发布源切换到 jackbba/scripting-sideload-store（自动更新与一键热更新均指向本仓库）\n6. 版本号升级至 v1.3.0"
 }
