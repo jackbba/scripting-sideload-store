@@ -35,7 +35,7 @@ import {
   type PairingExportFormat,
   type PairingRecord,
 } from "../core/pairing";
-import { verifyDevicePairing } from "../core/tunnel_session";
+import { checkRuntimeApiSupport, verifyDevicePairing } from "../core/tunnel_session";
 import { LocalStoreLiveActivity } from "../live_activity";
 import { loadStoreSettings } from "../store/installer";
 import { releaseKeepAlive, retainKeepAlive } from "../utils/keepalive";
@@ -73,12 +73,34 @@ export function PairingPage({ onChanged }: PairingPageProps) {
     onChanged?.(rec);
   }
 
+  /**
+   * 本机 Scripting 可能是「无原生开发者接口」构建：这时本页无法自己配对，
+   * 应当引导用户去「回环」脚本配对，再回到商店用「回环脚本借道」通道。
+   */
+  function nativeApiUnavailableHint(): string | null {
+    const support = checkRuntimeApiSupport();
+    if (support.supported) return null;
+    return (
+      `本机 Scripting 缺少原生开发者接口（${support.missing.join("、")}），无法在本页完成配对。` +
+      "请改用「回环」脚本完成配对（回环需切到 rsd-sdk / WASM / Python 后端），" +
+      "然后在商店「设置 → 隧道来源」选择「回环脚本借道」或「自动识别」。"
+    );
+  }
+
   async function runSelfPairing() {
     setShowIntro(false);
     setPairingInProgress(true);
     setIsError(false);
     setKeepAliveWarn("");
     let lease = false;
+
+    const unsupported = nativeApiUnavailableHint();
+    if (unsupported) {
+      setStatus(unsupported);
+      setIsError(true);
+      setPairingInProgress(false);
+      return;
+    }
 
     try {
       const host = await createHostIdentity();
@@ -186,6 +208,12 @@ export function PairingPage({ onChanged }: PairingPageProps) {
   async function handleVerifySaved() {
     if (!pairing) return;
     setIsError(false);
+    const unsupported = nativeApiUnavailableHint();
+    if (unsupported) {
+      setStatus(unsupported);
+      setIsError(true);
+      return;
+    }
     setStatus("正在通过反射通路测试 pair-verify…");
     try {
       const settings = loadStoreSettings();
